@@ -25,7 +25,7 @@ The **OSC argument type** matters:
 ### `light.*`
 - `<= 0` → `light.turn_off`
 - `int 1` → `homeassistant.turn_on` (restore last brightness)
-- `float 0.0–1.0` → `light.turn_on` with `brightness_pct` (`0.5` -> `50%`)
+- `float 0.0–1.0` → `light.turn_on` with `brightness_pct` (`0.5` → `50%`)
 - `> 1` → `light.turn_on` with raw `brightness` (`1–255`)
 
 ### `media_player.*`
@@ -44,18 +44,22 @@ The **OSC argument type** matters:
 - `> 1` → `fan.set_percentage` absolute percent (`0–100`, clamped)
 
 ### `input_number.*` / `number.*`
-- `float 0.0–1.0` -> scaled to the entity's `min`/`max` when available
-  - Example: min `10`, max `30`, incoming `0.25` -> `15`
-- otherwise -> `set_value` with the numeric value as-is
+- non-normalized numeric values are sent as-is via `set_value`
+- `float 0.0–1.0` → scaled to the entity's `min`/`max` when available
+  - `0.0` maps to `min`, `1.0` maps to `max`
+  - Example: min `10`, max `30`, incoming `0.25` → `15`
+- if `min`/`max` cannot be read, normalized floats pass through as raw values (`0.0–1.0`)
 
 ### `climate.*`
-- `float 0.0–1.0` -> scaled to entity `min_temp`/`max_temp` when available
-  - Example: min `16`, max `28`, incoming `0.5` -> `22`
-- otherwise -> `set_temperature` with the numeric value as-is
+- non-normalized numeric values are sent as-is via `set_temperature`
+- `float 0.0–1.0` → scaled to entity `min_temp`/`max_temp` when available
+  - `0.0` maps to `min_temp`, `1.0` maps to `max_temp`
+  - Example: min `16`, max `28`, incoming `0.5` → `22`
+- if `min_temp`/`max_temp` cannot be read, normalized floats pass through as raw values (`0.0–1.0`)
 
 ### Other domains
-- `<= 0` -> `homeassistant.turn_off`
-- `> 0` -> `homeassistant.turn_on`
+- `<= 0` → `homeassistant.turn_off`
+- `> 0` → `homeassistant.turn_on`
 
 ## Avoiding "0–1 becomes 0%–1%" mistakes
 

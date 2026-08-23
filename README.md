@@ -73,7 +73,7 @@ Open **Settings → Devices & Services**, find the OSC integration card, and cli
 | `0` / `false`        | `turn_off`                                                 |
 | `1` / `true`         | `turn_on`                                                  |
 | `float 0.0–1.0`      | **light** → brightness %; **media_player** → volume level; **cover** → position %; **fan** → speed %; **input_number/number** → scaled to entity min/max; **climate** → scaled to min/max temp |
-| `int > 1`            | **light** → brightness 0–255; **media_player** → volume 0–100 |
+| `int/float > 1`      | **light** → brightness 0–255; **media_player** → volume 0–100; **cover/fan** → absolute % |
 | numeric value        | **input_number** / **number** → `set_value`; **climate** → `set_temperature` |
 | `"on"` / `"off"`     | `turn_on` / `turn_off`                                     |
 | `"toggle"`           | `toggle`                                                   |

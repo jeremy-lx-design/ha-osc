@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import logging
+from numbers import Integral, Real
 import re
 from typing import Any
 
@@ -30,6 +31,14 @@ _LOGGER = logging.getLogger(__name__)
 
 # Valid HA entity ID: domain.object_id
 _ENTITY_ID_RE = re.compile(r"^[a-z_][a-z0-9_]*\.[a-z0-9_]+$")
+
+# Adaptive debounce tuning constants.
+_DEBOUNCE_IDLE_MULTIPLIER = 2.0
+# EMA weights: these should always sum to 1.0.
+_DEBOUNCE_EMA_PREVIOUS_WEIGHT = 0.6
+_DEBOUNCE_EMA_NEW_WEIGHT = 0.4
+_DEBOUNCE_CADENCE_MULTIPLIER = 1.5
+_DEBOUNCE_MIN_DELAY_MS = 15.0
 
 
 # ---------------------------------------------------------------------------
@@ -128,6 +137,22 @@ def _scale_normalized_to_state_range(
     return minimum + (normalized_value * (maximum - minimum))
 
 
+def _scaled_if_normalized(
+    numeric_value: float,
+    normalized_float: bool,
+    entity_state: State | None,
+    minimum_key: str,
+    maximum_key: str,
+) -> float:
+    """Scale normalized float values to entity range, otherwise return raw."""
+    if not normalized_float:
+        return numeric_value
+    scaled = _scale_normalized_to_state_range(
+        numeric_value, entity_state, minimum_key, maximum_key
+    )
+    return numeric_value if scaled is None else scaled
+
+
 # ---------------------------------------------------------------------------
 # Service-call resolver
 # ---------------------------------------------------------------------------
@@ -163,15 +188,15 @@ def resolve_service_call(
         return "homeassistant", svc, {"entity_id": entity_id}
 
     # --- Numeric (int / float) ---------------------------------------------
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if isinstance(value, Real) and not isinstance(value, bool):
         fval = float(value)
-        normalized_float = isinstance(value, float) and 0.0 <= fval <= 1.0
+        normalized_float = not isinstance(value, Integral) and 0.0 <= fval <= 1.0
 
         if domain == "light":
             if fval <= 0:
                 return "light", "turn_off", {"entity_id": entity_id}
             # Integer 1 = plain turn_on — let HA restore the last brightness
-            if isinstance(value, int) and value == 1:
+            if isinstance(value, Integral) and value == 1:
                 return "homeassistant", "turn_on", {"entity_id": entity_id}
             if fval <= 1.0:
                 # Float 0.0–1.0 = normalized brightness percentage
@@ -212,30 +237,16 @@ def resolve_service_call(
                 "percentage": min(100, max(1, pct)),
             }
 
-        if domain == "input_number":
-            target = fval
-            if normalized_float:
-                scaled = _scale_normalized_to_state_range(fval, entity_state, "min", "max")
-                if scaled is not None:
-                    target = scaled
-            return "input_number", "set_value", {"entity_id": entity_id, "value": target}
-
-        if domain == "number":
-            target = fval
-            if normalized_float:
-                scaled = _scale_normalized_to_state_range(fval, entity_state, "min", "max")
-                if scaled is not None:
-                    target = scaled
-            return "number", "set_value", {"entity_id": entity_id, "value": target}
+        if domain in ("input_number", "number"):
+            target = _scaled_if_normalized(
+                fval, normalized_float, entity_state, "min", "max"
+            )
+            return domain, "set_value", {"entity_id": entity_id, "value": target}
 
         if domain == "climate":
-            target = fval
-            if normalized_float:
-                scaled = _scale_normalized_to_state_range(
-                    fval, entity_state, "min_temp", "max_temp"
-                )
-                if scaled is not None:
-                    target = scaled
+            target = _scaled_if_normalized(
+                fval, normalized_float, entity_state, "min_temp", "max_temp"
+            )
             return "climate", "set_temperature", {
                 "entity_id": entity_id,
                 "temperature": target,
@@ -375,16 +386,23 @@ class OSCServer:
         interval_ms = max(1.0, (now - last_seen) * 1000.0)
 
         # New gesture after being idle: send immediately.
-        if interval_ms >= (max_delay_ms * 2):
-            self._debounce_ema_ms[canonical] = interval_ms
+        if interval_ms >= (max_delay_ms * _DEBOUNCE_IDLE_MULTIPLIER):
+            self._debounce_ema_ms.pop(canonical, None)
             return 0
 
         previous = self._debounce_ema_ms.get(canonical, interval_ms)
-        ema_ms = (previous * 0.6) + (interval_ms * 0.4)
+        ema_ms = (
+            (previous * _DEBOUNCE_EMA_PREVIOUS_WEIGHT)
+            + (interval_ms * _DEBOUNCE_EMA_NEW_WEIGHT)
+        )
         self._debounce_ema_ms[canonical] = ema_ms
 
         # Smooth fast streams, but keep a small floor to preserve coalescing.
-        return int(min(max_delay_ms, max(15.0, ema_ms * 1.5)))
+        adaptive_delay = min(
+            max_delay_ms,
+            max(_DEBOUNCE_MIN_DELAY_MS, ema_ms * _DEBOUNCE_CADENCE_MULTIPLIER),
+        )
+        return max(1, int(adaptive_delay))
 
     def _schedule_debounced(
         self, canonical: str, svc_domain: str, svc_name: str, svc_data: dict
