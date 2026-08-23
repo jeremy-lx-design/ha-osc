@@ -16,6 +16,7 @@ Designed for DAWs, lighting desks, TouchOSC, Lemur, and any other OSC-capable co
 - **Simple filter rules** — a single text box in the UI lets you whitelist or blacklist any address pattern using `+` / `-` prefix and `*` wildcards
 - **Whitelist mode** — add any `+` rule and nothing fires except what you explicitly allow
 - **Smart value mapping** — floats, integers, booleans, and strings all map to the right service call per domain
+- **Adaptive smoothing** — continuous controls (faders/sliders) are coalesced automatically based on message cadence
 - **Multiple instances** — add the integration more than once to listen on different ports
 - **No restarts needed** — filter rules update live; port changes trigger an automatic reload
 
@@ -71,11 +72,13 @@ Open **Settings → Devices & Services**, find the OSC integration card, and cli
 | *(no args)*          | `toggle`                                                   |
 | `0` / `false`        | `turn_off`                                                 |
 | `1` / `true`         | `turn_on`                                                  |
-| `float 0.0–1.0`      | **light** → brightness %; **media_player** → volume level; **cover** → position %; **fan** → speed % |
+| `float 0.0–1.0`      | **light** → brightness %; **media_player** → volume level; **cover** → position %; **fan** → speed %; **input_number/number** → scaled to entity min/max; **climate** → scaled to min/max temp |
 | `int > 1`            | **light** → brightness 0–255; **media_player** → volume 0–100 |
-| `"toggle"`           | `toggle`                                                   |
-| `"on"` / `"off"`     | `turn_on` / `turn_off`                                     |
 | numeric value        | **input_number** / **number** → `set_value`; **climate** → `set_temperature` |
+| `"on"` / `"off"`     | `turn_on` / `turn_off`                                     |
+| `"toggle"`           | `toggle`                                                   |
+
+For a full type-by-type reference (including OSC type tag behavior and examples), see [DATA_TYPES.md](DATA_TYPES.md).
 
 ---
 

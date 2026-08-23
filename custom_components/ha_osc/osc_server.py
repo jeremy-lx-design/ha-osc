@@ -22,7 +22,7 @@ from pythonosc.dispatcher import Dispatcher
 from pythonosc.osc_server import AsyncIOOSCUDPServer
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, State
 
 from .const import CONF_DEBOUNCE_MS, CONF_FILTER_RULES, CONF_PORT, DEFAULT_DEBOUNCE_MS, DEFAULT_FILTER_RULES, DEFAULT_PORT
 
@@ -101,12 +101,42 @@ def is_address_allowed(osc_address: str, rules: list[tuple[str, str]]) -> bool:
     return not has_allow_rules
 
 
+def _attr_float(attributes: dict[str, Any], key: str) -> float | None:
+    """Best-effort float conversion for a Home Assistant state attribute."""
+    raw = attributes.get(key)
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _scale_normalized_to_state_range(
+    normalized_value: float,
+    entity_state: State | None,
+    minimum_key: str,
+    maximum_key: str,
+) -> float | None:
+    """Scale 0.0-1.0 to an entity's configured min/max range."""
+    if entity_state is None:
+        return None
+    minimum = _attr_float(entity_state.attributes, minimum_key)
+    maximum = _attr_float(entity_state.attributes, maximum_key)
+    if minimum is None or maximum is None or maximum <= minimum:
+        return None
+    return minimum + (normalized_value * (maximum - minimum))
+
+
 # ---------------------------------------------------------------------------
 # Service-call resolver
 # ---------------------------------------------------------------------------
 
 def resolve_service_call(
-    domain: str, entity_id: str, args: list[Any]
+    domain: str,
+    entity_id: str,
+    args: list[Any],
+    entity_state: State | None = None,
 ) -> tuple[str, str, dict[str, Any]] | None:
     """Map an OSC *domain*, *entity_id*, and argument list to an HA service call.
 
@@ -118,7 +148,7 @@ def resolve_service_call(
     - No arguments → toggle
     - ``bool`` / ``int 0``  → turn_off
     - ``int 1``             → turn_on
-    - ``float 0.0–1.0``    → percentage / level (domain-aware)
+    - ``float 0.0–1.0``    → normalized value (domain-aware scaling)
     - ``float/int > 1``    → absolute value (brightness 0-255, temp, etc.)
     - ``str``              → "on"/"off"/"toggle" keywords
     """
@@ -135,6 +165,7 @@ def resolve_service_call(
     # --- Numeric (int / float) ---------------------------------------------
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         fval = float(value)
+        normalized_float = isinstance(value, float) and 0.0 <= fval <= 1.0
 
         if domain == "light":
             if fval <= 0:
@@ -182,15 +213,32 @@ def resolve_service_call(
             }
 
         if domain == "input_number":
-            return "input_number", "set_value", {"entity_id": entity_id, "value": fval}
+            target = fval
+            if normalized_float:
+                scaled = _scale_normalized_to_state_range(fval, entity_state, "min", "max")
+                if scaled is not None:
+                    target = scaled
+            return "input_number", "set_value", {"entity_id": entity_id, "value": target}
 
         if domain == "number":
-            return "number", "set_value", {"entity_id": entity_id, "value": fval}
+            target = fval
+            if normalized_float:
+                scaled = _scale_normalized_to_state_range(fval, entity_state, "min", "max")
+                if scaled is not None:
+                    target = scaled
+            return "number", "set_value", {"entity_id": entity_id, "value": target}
 
         if domain == "climate":
+            target = fval
+            if normalized_float:
+                scaled = _scale_normalized_to_state_range(
+                    fval, entity_state, "min_temp", "max_temp"
+                )
+                if scaled is not None:
+                    target = scaled
             return "climate", "set_temperature", {
                 "entity_id": entity_id,
-                "temperature": fval,
+                "temperature": target,
             }
 
         # Generic on/off for everything else
@@ -228,6 +276,8 @@ class OSCServer:
         self._monitor_callback: Any | None = None
         self._pending_handles: dict[str, asyncio.TimerHandle] = {}
         self._pending_data: dict[str, tuple[str, str, dict]] = {}
+        self._debounce_last_seen: dict[str, float] = {}
+        self._debounce_ema_ms: dict[str, float] = {}
 
     # ------------------------------------------------------------------
     # Properties
@@ -252,7 +302,7 @@ class OSCServer:
 
     @property
     def _debounce_ms(self) -> int:
-        """Return the debounce interval in ms (0 = disabled)."""
+        """Return max adaptive debounce interval in ms (0 = disabled)."""
         raw = self._entry.options.get(
             CONF_DEBOUNCE_MS,
             self._entry.data.get(CONF_DEBOUNCE_MS, DEFAULT_DEBOUNCE_MS),
@@ -279,6 +329,8 @@ class OSCServer:
             handle.cancel()
         self._pending_handles.clear()
         self._pending_data.clear()
+        self._debounce_last_seen.clear()
+        self._debounce_ema_ms.clear()
         if self._transport is not None:
             self._transport.close()
             self._transport = None
@@ -292,14 +344,57 @@ class OSCServer:
         """Remove the monitor callback."""
         self._monitor_callback = None
 
+    def _is_continuous_value_update(self, svc_data: dict[str, Any]) -> bool:
+        """Return True for services that represent continuously changing values."""
+        return any(
+            key in svc_data
+            for key in (
+                "brightness",
+                "brightness_pct",
+                "volume_level",
+                "position",
+                "percentage",
+                "value",
+                "temperature",
+            )
+        )
+
+    def _adaptive_delay_ms(self, canonical: str) -> int:
+        """Compute adaptive delay from message cadence for a single OSC address."""
+        max_delay_ms = self._debounce_ms
+        if max_delay_ms <= 0:
+            return 0
+
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        last_seen = self._debounce_last_seen.get(canonical)
+        self._debounce_last_seen[canonical] = now
+        if last_seen is None:
+            return 0
+
+        interval_ms = max(1.0, (now - last_seen) * 1000.0)
+
+        # New gesture after being idle: send immediately.
+        if interval_ms >= (max_delay_ms * 2):
+            self._debounce_ema_ms[canonical] = interval_ms
+            return 0
+
+        previous = self._debounce_ema_ms.get(canonical, interval_ms)
+        ema_ms = (previous * 0.6) + (interval_ms * 0.4)
+        self._debounce_ema_ms[canonical] = ema_ms
+
+        # Smooth fast streams, but keep a small floor to preserve coalescing.
+        return int(min(max_delay_ms, max(15.0, ema_ms * 1.5)))
+
     def _schedule_debounced(
         self, canonical: str, svc_domain: str, svc_name: str, svc_data: dict
     ) -> None:
-        """Cancel any queued call for this address and reschedule with the latest value.
+        """Queue, coalesce, and adaptively flush service calls per OSC address.
 
-        When rapid messages arrive (e.g. a fader being moved), only the last
-        value is sent to HA once the stream goes quiet for *debounce_ms* ms.
-        Set debounce_ms to 0 to disable and fire every message immediately.
+        Discrete commands (toggle/on/off/pause) fire immediately. For continuous
+        values (brightness/volume/position/etc), the first message fires
+        immediately, then rapid follow-up updates are coalesced with an adaptive
+        delay derived from observed message cadence, capped by *debounce_ms*.
         """
         existing = self._pending_handles.pop(canonical, None)
         if existing is not None:
@@ -307,7 +402,11 @@ class OSCServer:
 
         self._pending_data[canonical] = (svc_domain, svc_name, svc_data)
 
-        delay = self._debounce_ms
+        if not self._is_continuous_value_update(svc_data):
+            self._fire_debounced(canonical)
+            return
+
+        delay = self._adaptive_delay_ms(canonical)
         if delay <= 0:
             self._fire_debounced(canonical)
             return
@@ -368,7 +467,12 @@ class OSCServer:
         service_info: tuple | None = None
         service_str: str | None = None
         if not blocked:
-            service_info = resolve_service_call(domain, entity_id, args)
+            service_info = resolve_service_call(
+                domain,
+                entity_id,
+                args,
+                self._hass.states.get(entity_id),
+            )
             if service_info:
                 service_str = f"{service_info[0]}.{service_info[1]}"
 
