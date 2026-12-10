@@ -147,7 +147,7 @@ Filter rules are entered one per line in the **Filter Rules** text box. They use
 
 ## Contributing
 
-Pull requests and issues are welcome at [github.com/jeremy-lx-design/ha-osc](https://github.com/jeremy-lx-design/ha-osc).
+Pull requests and issues are welcome at [gitlab.com/jeremy-lx-design1/home-assistant/ha-osc](https://gitlab.com/jeremy-lx-design1/home-assistant/ha-osc).
 
 ---
 
